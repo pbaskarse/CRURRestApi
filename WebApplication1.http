@@ -1,0 +1,13 @@
+@WebApplication1_HostAddress = http://localhost:5227
+
+GET {{WebApplication1_HostAddress}}/weatherforecast/
+Accept: application/json
+
+POST https://localhost:7000/api/auth/login
+Content-Type: application/json
+{
+  "username": "admin",
+  "password": "Password123!"
+}
+
+###

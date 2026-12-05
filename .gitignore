@@ -1,0 +1,14 @@
+# Ignore the React frontend subfolder
+client/
+
+# Ignore .NET build folders and user files
+bin/
+obj/
+.vs/
+*.user
+*.suo
+
+# Ignore local SQLite database files
+*.db
+*.sqlite
+*.sqlite3

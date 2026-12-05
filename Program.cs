@@ -99,6 +99,7 @@ using (var connection = new SqliteConnection(builder.Configuration.GetConnection
         );
         """);
 }
+app.MapGet("/", () => Results.Ok(new { status = "CRURRestApi is running" }));
 
 app.Run();
 

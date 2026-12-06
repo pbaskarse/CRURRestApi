@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.IdentityModel.Tokens.Jwt;
 using System.Text;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.AspNetCore.Authorization;
 
 namespace WebApplication1.Controllers
 {
@@ -36,6 +37,7 @@ namespace WebApplication1.Controllers
             return Unauthorized("Invalid credentials");
         }
 
+        [Authorize] // <-- Add this attribute
         [HttpGet("profile")]
         public IActionResult GetProfile()
         {
@@ -64,8 +66,14 @@ namespace WebApplication1.Controllers
         public IActionResult Logout()
         {
             // 4. Wipe all server-side session data for this user
-            HttpContext.Session.Clear();
-            return Ok(new { message = "Session cleared" });
+            //HttpContext.Session.Clear();
+            Response.Cookies.Delete("auth_token", new CookieOptions
+            {
+                HttpOnly = true,
+                Secure = true,
+                SameSite = SameSiteMode.None
+            });
+            return Ok(new { message = "Cookies Cleared,Logged Out" });
         }
         private string GenerateJwtToken(string userId, string userName, string userRole)
         {

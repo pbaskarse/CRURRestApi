@@ -21,7 +21,7 @@ builder.Services.AddCors(options =>
     {
         policy.WithOrigins(
                   "http://localhost:5173",
-                  "https://github.io"
+                  "https://pbaskarse.github.io"
               )
               .AllowAnyHeader()
               .AllowAnyMethod()

@@ -21,7 +21,7 @@ namespace WebApplication1.Controllers
             {
                 var userId = "101";
                 var userName = "Baskar";
-                var userRole = "User";
+                var userRole = "Software Developer";
                 var token = GenerateJwtToken(userId, userName, userRole);
                 var cookieoptions = new CookieOptions
                 {
@@ -43,7 +43,6 @@ namespace WebApplication1.Controllers
         {
             // 3. Read the data back on subsequent requests
             var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-            var email = User.FindFirstValue(ClaimTypes.Email);
             var name = User.FindFirstValue(ClaimTypes.Name);
             var role = User.FindFirstValue(ClaimTypes.Role);
 
@@ -57,7 +56,6 @@ namespace WebApplication1.Controllers
             {
                 Id = userId,
                 Name = name,
-                Email = email,
                 Role = role
             });
         }
@@ -65,8 +63,6 @@ namespace WebApplication1.Controllers
         [HttpPost("logout")]
         public IActionResult Logout()
         {
-            // 4. Wipe all server-side session data for this user
-            //HttpContext.Session.Clear();
             Response.Cookies.Delete("auth_token", new CookieOptions
             {
                 HttpOnly = true,

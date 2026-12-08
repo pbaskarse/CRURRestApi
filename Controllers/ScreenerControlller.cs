@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 using System.Data;
 using System.Security.Claims;
 using System.Text;
+using WebApplication1.Services;
 
 namespace WebApplication1.Controllers
 {
@@ -16,8 +17,11 @@ namespace WebApplication1.Controllers
         public record ScreenerQueryRequest(
             List<FilterRule> Filters,
             string? Sector = null,
+            string? Search = null,
             string? SortBy = "MarketCap",
-            bool Descending = true
+            bool Descending = true,
+            int Page = 1,
+            int PageSize = 25
         );
 
         public class StockDto
@@ -43,7 +47,8 @@ namespace WebApplication1.Controllers
             ["roce"] = "ROCE",
             ["debttoequity"] = "DebtToEquity",
             ["dividendyield"] = "DividendYield",
-            ["currentprice"] = "CurrentPrice"
+            ["currentprice"] = "CurrentPrice",
+            ["symbol"] = "Symbol"
         };
 
         private static readonly HashSet<string> AllowedOperators = [">", "<", ">=", "<=", "="];
@@ -51,14 +56,20 @@ namespace WebApplication1.Controllers
         [HttpPost("query")]
         public async Task<IActionResult> RunQuery([FromBody] ScreenerQueryRequest request)
         {
-            var sql = new StringBuilder("SELECT * FROM Stocks WHERE 1=1");
+            var whereClause = new StringBuilder(" WHERE 1=1");
             var parameters = new DynamicParameters();
             int index = 0;
 
             if (!string.IsNullOrWhiteSpace(request.Sector) && request.Sector != "ALL")
             {
-                sql.Append(" AND Sector = @Sector");
+                whereClause.Append(" AND Sector = @Sector");
                 parameters.Add("@Sector", request.Sector);
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Search))
+            {
+                whereClause.Append(" AND (Symbol LIKE @Search OR CompanyName LIKE @Search)");
+                parameters.Add("@Search", $"%{request.Search.Trim()}%");
             }
 
             foreach (var rule in request.Filters)
@@ -67,20 +78,43 @@ namespace WebApplication1.Controllers
                     AllowedOperators.Contains(rule.Operator))
                 {
                     var paramName = $"@val{index++}";
-                    sql.Append($" AND {safeColumn} {rule.Operator} {paramName}");
+                    whereClause.Append($" AND {safeColumn} {rule.Operator} {paramName}");
                     parameters.Add(paramName, rule.Value);
                 }
             }
+
+            var totalCount = await _db.ExecuteScalarAsync<int>(
+                $"SELECT COUNT(*) FROM Stocks{whereClause};", parameters);
 
             var sortColumn = AllowedColumns.TryGetValue(request.SortBy ?? "", out var safeSort)
                 ? safeSort
                 : "MarketCap";
             var direction = request.Descending ? "DESC" : "ASC";
 
-            sql.Append($" ORDER BY {sortColumn} {direction} LIMIT 100;");
+            var page = Math.Max(1, request.Page);
+            var pageSize = Math.Clamp(request.PageSize, 10, 100);
+            var offset = (page - 1) * pageSize;
 
-            var stocks = await _db.QueryAsync<StockDto>(sql.ToString(), parameters);
-            return Ok(stocks);
+            parameters.Add("@Limit", pageSize);
+            parameters.Add("@Offset", offset);
+
+            var dataSql = $"SELECT * FROM Stocks{whereClause} ORDER BY {sortColumn} {direction}, Symbol ASC LIMIT @Limit OFFSET @Offset;";
+            var items = await _db.QueryAsync<StockDto>(dataSql, parameters);
+
+            return Ok(new
+            {
+                Items = items,
+                TotalCount = totalCount,
+                Page = page,
+                PageSize = pageSize
+            });
+        }
+
+        [HttpPost("sync")]
+        public IActionResult TriggerSync([FromServices] NseDataSyncService syncService)
+        {
+            _ = Task.Run(() => syncService.SyncAllMarketDataAsync(CancellationToken.None));
+            return Accepted(new { message = "NSE stock sync started in background. Refresh in ~10 seconds." });
         }
 
         [HttpGet("watchlist")]

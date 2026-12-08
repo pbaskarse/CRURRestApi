@@ -9,10 +9,12 @@ using System.Data;
 using Dapper;
 
 var builder = WebApplication.CreateBuilder(args);
-
+builder.Services.AddHttpClient();
+builder.Services.AddSingleton<NseDataSyncService>();
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 builder.Services.AddScoped<TokenService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<NseDataSyncService>());
 // 1. Register SQLite IDbConnection for Dapper
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection") ?? "Data Source=screener.db";
 builder.Services.AddScoped<IDbConnection>(_ => new SqliteConnection(connectionString));

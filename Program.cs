@@ -22,8 +22,9 @@ builder.Services.AddCors(options =>
     options.AddPolicy("ReactPolicy", policy =>
     {
         policy.WithOrigins(
-                  "http://localhost:5173",
-                  "https://pbaskarse.github.io"
+                  "https://pbaskarse.github.io",
+                 "http://localhost:5173",
+                "http://localhost:3000"
               )
               .AllowAnyHeader()
               .AllowAnyMethod()
@@ -66,7 +67,7 @@ if (app.Environment.IsDevelopment())
     app.MapOpenApi();
     app.UseHttpsRedirection();
 }
-
+app.UseRouting();
 app.UseCors("ReactPolicy");
 app.UseAuthentication(); // Must precede UseAuthorization
 app.UseAuthorization();
@@ -128,8 +129,3 @@ using (var connection = new SqliteConnection(connectionString))
 app.MapGet("/", () => Results.Ok(new { status = "IndiaScreener API is running" }));
 
 app.Run();
-
-record WeatherForecast(DateOnly Date, int TemperatureC, string? Summary)
-{
-    public int TemperatureF => 32 + (int)(TemperatureC / 0.5556);
-}

@@ -22,7 +22,7 @@ public record LoginRequest(string Username, string Password);
             try
             {
                 // Simulates a 5-second database query
-                await Task.Delay(5000, cancellationToken);
+                await Task.Delay(200, cancellationToken);
             }
             catch (OperationCanceledException)
             {

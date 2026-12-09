@@ -1,5 +1,3 @@
-using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
@@ -9,14 +7,23 @@ using System.Data;
 using Dapper;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddHttpClient();
+builder.Services.AddHttpClient("NseClient")
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+                UseCookies = true,
+        CookieContainer = new System.Net.CookieContainer(),
+        AutomaticDecompression = System.Net.DecompressionMethods.All
+
+    });
 builder.Services.AddSingleton<NseDataSyncService>();
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 builder.Services.AddScoped<TokenService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<NseDataSyncService>());
 // 1. Register SQLite IDbConnection for Dapper
-var connectionString = builder.Configuration.GetConnectionString("DefaultConnection") ?? "Data Source=screener.db";
+var connectionString = builder.Configuration.GetConnectionString
+
+("DefaultConnection") ?? "Data Source=screener.db";
 builder.Services.AddScoped<IDbConnection>(_ => new SqliteConnection(connectionString));
 // 1. Configure CORS for both local dev and your GitHub Pages site
 builder.Services.AddCors(options =>
@@ -109,23 +116,6 @@ using (var connection = new SqliteConnection(connectionString))
         """);
 
     var stockCount = connection.ExecuteScalar<int>("SELECT COUNT(*) FROM Stocks;");
-    if (stockCount == 0)
-    {
-        connection.Execute("""
-            INSERT INTO Stocks (Symbol, CompanyName, Sector, CurrentPrice, MarketCap, StockPE, ROE, ROCE, DebtToEquity, DividendYield, UpdatedAt)
-            VALUES 
-            ('RELIANCE', 'Reliance Industries Ltd', 'Energy', 1285.50, 1739000, 24.8, 9.2, 10.4, 0.41, 0.39, datetime('now')),
-            ('TCS', 'Tata Consultancy Services Ltd', 'IT', 4120.00, 1490000, 30.1, 51.5, 64.2, 0.08, 1.35, datetime('now')),
-            ('HDFCBANK', 'HDFC Bank Ltd', 'Banking', 1740.25, 1325000, 19.4, 16.8, 7.9, 0.00, 1.12, datetime('now')),
-            ('BHARTIARTL', 'Bharti Airtel Ltd', 'Telecom', 1645.00, 938000, 54.2, 14.1, 13.5, 1.85, 0.48, datetime('now')),
-            ('ICICIBANK', 'ICICI Bank Ltd', 'Banking', 1295.80, 912000, 18.9, 17.9, 8.2, 0.00, 0.77, datetime('now')),
-            ('INFY', 'Infosys Ltd', 'IT', 1890.00, 785000, 28.5, 31.8, 40.1, 0.10, 2.05, datetime('now')),
-            ('ITC', 'ITC Ltd', 'FMCG', 478.60, 598000, 28.9, 28.4, 36.7, 0.00, 2.87, datetime('now')),
-            ('SUNPHARMA', 'Sun Pharmaceutical Industries', 'Pharma', 1810.00, 434000, 38.2, 16.5, 19.8, 0.04, 0.85, datetime('now')),
-            ('TATAMOTORS', 'Tata Motors Ltd', 'Automobile', 795.40, 292000, 9.8, 34.1, 21.6, 0.72, 0.75, datetime('now')),
-            ('COALINDIA', 'Coal India Ltd', 'Mining', 415.20, 255000, 7.2, 46.5, 61.2, 0.06, 6.14, datetime('now'));
-            """);
-    }
 }
 
 app.MapGet("/", () => Results.Ok(new { status = "IndiaScreener API is running" }));

@@ -53,8 +53,19 @@ namespace WebApplication1.Services
         private async Task SyncNseEquityListAsync(SqliteConnection db, CancellationToken ct)
         {
             var client = CreateNseHttpClient();
-            var csvStream = await client.GetStreamAsync(
-                "https://nseindia.com", ct);
+            var response = await client.GetAsync("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", ct);
+            response.EnsureSuccessStatusCode();
+
+            // Guard against NSE returning an HTML block page with a 200 OK status
+            var contentType = response.Content.Headers.ContentType?.MediaType;
+            if (contentType != null && contentType.Contains("html", StringComparison.OrdinalIgnoreCase))
+            {
+                var preview = await response.Content.ReadAsStringAsync(ct);
+                throw new InvalidOperationException($"NSE returned HTML instead of CSV. Preview: {preview[..Math.Min(200, preview.Length)]}");
+            }
+
+            await using var csvStream = await response.Content.ReadAsStreamAsync(ct);
+
 
             using var parser = new TextFieldParser(csvStream);
             parser.TextFieldType = FieldType.Delimited;
@@ -105,7 +116,7 @@ namespace WebApplication1.Services
                 if (targetDate.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) continue;
 
                 var dateStr = targetDate.ToString("ddMMyyyy", CultureInfo.InvariantCulture);
-                var url = $"https://nseindia.com_{dateStr}.csv";
+               var url = $"https://nseindia.com_{dateStr}.csv";
 
                 try
                 {
@@ -247,9 +258,12 @@ WHERE Symbol = @Symbol;
         }
         private HttpClient CreateNseHttpClient()
         {
-            var client = _httpClientFactory.CreateClient();
-            client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-            client.DefaultRequestHeaders.Add("Accept", "text/csv,/");
+            var client = _httpClientFactory.CreateClient("NseClient");
+            client.DefaultRequestHeaders.Clear();
+            client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+            client.DefaultRequestHeaders.Add("Accept", "text/csv,application/csv,text/plain,*/*");
+            client.DefaultRequestHeaders.Add("Accept-Language", "en-US,en;q=0.9");
+            client.DefaultRequestHeaders.Add("Referer", "https://nseindia.com");
             return client;
         }
     }

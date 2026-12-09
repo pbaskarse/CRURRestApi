@@ -74,8 +74,7 @@ namespace WebApplication1.Controllers
 
             foreach (var rule in request.Filters)
             {
-                if (AllowedColumns.TryGetValue(rule.Field, out var safeColumn) &&
-                    AllowedOperators.Contains(rule.Operator))
+                if (AllowedColumns.TryGetValue(rule.Field, out var safeColumn) && AllowedOperators.Contains(rule.Operator))
                 {
                     var paramName = $"@val{index++}";
                     whereClause.Append($" AND {safeColumn} {rule.Operator} {paramName}");

@@ -14,8 +14,9 @@ namespace WebApplication1.Controllers
 
         public record LoginRequest(string Username, string Password);
         [HttpPost("login")]
-        public IActionResult Login([FromBody] LoginRequest request)
+        public async Task<IActionResult> Login([FromBody] LoginRequest request,CancellationToken cancellationToken)
         {
+            await Task.Delay(500, cancellationToken); // Simulate async operation, e.g., database call
             // Replace with real database/Identity user validation
             if (request.Username == "admin" && request.Password == "Password123!")
             {
@@ -39,7 +40,7 @@ namespace WebApplication1.Controllers
 
         [Authorize] // <-- Add this attribute
         [HttpGet("profile")]
-        public IActionResult GetProfile()
+        public async Task<IActionResult> GetProfile(CancellationToken cancellationToken)
         {
             // 3. Read the data back on subsequent requests
             var userId = User.FindFirstValue(ClaimTypes.NameIdentifier);
@@ -51,7 +52,9 @@ namespace WebApplication1.Controllers
                 return Unauthorized(new { message = "Session expired or not logged in" });
             }
 
-
+ // Example: If you fetch additional profile data from a database, pass the token
+            var profileDetails = await _userService.GetDetailsAsync(userId, cancellationToken);
+           // await Task.CompletedTask;
             return Ok(new
             {
                 Id = userId,

@@ -67,7 +67,11 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
         };
     });
 
-
+// 2. Add Request Timeouts
+builder.Services.AddRequestTimeouts(options =>
+{
+    options.AddPolicy("FastAuthPolicy", TimeSpan.FromSeconds(3));
+});
 var app = builder.Build();
 
 // 3. Configure the HTTP request pipeline
@@ -78,6 +82,7 @@ if (app.Environment.IsDevelopment())
 }
 app.UseRouting();
 app.UseCors("ReactPolicy");
+app.UseRequestTimeouts();
 app.UseAuthentication(); // Must precede UseAuthorization
 app.UseAuthorization();
 app.MapControllers();

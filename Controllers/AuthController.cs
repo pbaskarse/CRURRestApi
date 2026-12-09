@@ -4,6 +4,7 @@ using System.IdentityModel.Tokens.Jwt;
 using System.Text;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http.Timeouts; // 1. Added for [RequestTimeout]
 
 namespace WebApplication1.Controllers
 {
@@ -11,13 +12,23 @@ namespace WebApplication1.Controllers
     [Route("api/[controller]")]
     public class AuthController(IConfiguration _configuration) : ControllerBase
     {
-
-        public record LoginRequest(string Username, string Password);
+public record LoginRequest(string Username, string Password);
         [HttpPost("login")]
-        public async Task<IActionResult> Login([FromBody] LoginRequest request,CancellationToken cancellationToken)
+        [RequestTimeout("FastAuthPolicy")]
+        public async Task<IActionResult> Login([FromBody] LoginRequest request, CancellationToken cancellationToken)
         {
-            await Task.Delay(500, cancellationToken); // Simulate async operation, e.g., database call
-            // Replace with real database/Identity user validation
+            Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] Server: Login started...");
+
+            try
+            {
+                // Simulates a 5-second database query
+                await Task.Delay(5000, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] Server: Canceled! (React aborted or 3s timeout hit)");
+                throw;
+            }
             if (request.Username == "admin" && request.Password == "Password123!")
             {
                 var userId = "101";
@@ -35,7 +46,7 @@ namespace WebApplication1.Controllers
                 return Ok(new { Token = token });
             }
 
-            return Unauthorized("Invalid credentials");
+              return Unauthorized(new { message = "Invalid credentials" });
         }
 
         [Authorize] // <-- Add this attribute
@@ -52,9 +63,9 @@ namespace WebApplication1.Controllers
                 return Unauthorized(new { message = "Session expired or not logged in" });
             }
 
- // Example: If you fetch additional profile data from a database, pass the token
-            var profileDetails = await _userService.GetDetailsAsync(userId, cancellationToken);
-           // await Task.CompletedTask;
+            // Example: If you fetch additional profile data from a database, pass the token
+            // var profileDetails = await _userService.GetDetailsAsync(userId, cancellationToken);
+            await Task.CompletedTask;
             return Ok(new
             {
                 Id = userId,

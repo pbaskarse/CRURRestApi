@@ -186,6 +186,7 @@ public sealed class NseDataSyncService(
                 var url = "https://www.nseindia.com/api/quote-equity?symbol=" +
                           Uri.EscapeDataString(symbol);
 
+
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.Referrer = new Uri("https://www.nseindia.com/");
                 request.Headers.Accept.ParseAdd("application/json, text/plain, */*");

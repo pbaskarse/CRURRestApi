@@ -7,23 +7,35 @@ using System.Data;
 using Dapper;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddHttpClient("NseClient")
-    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
-    {
-                UseCookies = true,
-        CookieContainer = new System.Net.CookieContainer(),
-        AutomaticDecompression = System.Net.DecompressionMethods.All
-
-    });
+builder.Services.AddHttpClient("NseClient", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(25);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+        "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
+})
+.ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+{
+    UseCookies = true,
+    CookieContainer = new System.Net.CookieContainer(),
+    AutomaticDecompression =
+        System.Net.DecompressionMethods.All
+});
 builder.Services.AddSingleton<NseDataSyncService>();
+
+builder.Services.AddHostedService<NseDataSyncService>(sp =>
+    sp.GetRequiredService<NseDataSyncService>());
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 builder.Services.AddScoped<TokenService>();
-builder.Services.AddHostedService(sp => sp.GetRequiredService<NseDataSyncService>());
-// 1. Register SQLite IDbConnection for Dapper
-var connectionString = builder.Configuration.GetConnectionString
+var connectionString =
+    builder.Configuration.GetConnectionString("DefaultConnection")
+    ?? $"Data Source={Path.Combine(
+        builder.Environment.ContentRootPath,
+        "screener.db")}";
 
-("DefaultConnection") ?? "Data Source=screener.db";
+builder.Configuration["ConnectionStrings:DefaultConnection"]
+    = connectionString;
 builder.Services.AddScoped<IDbConnection>(_ => new SqliteConnection(connectionString));
 // 1. Configure CORS for both local dev and your GitHub Pages site
 builder.Services.AddCors(options =>
@@ -120,7 +132,12 @@ using (var connection = new SqliteConnection(connectionString))
         );
         """);
 
-    var stockCount = connection.ExecuteScalar<int>("SELECT COUNT(*) FROM Stocks;");
+   var stockCount = await connection.ExecuteScalarAsync<int>(
+    "SELECT COUNT(*) FROM Stocks;");
+
+app.Logger.LogInformation(
+    "SQLite initialized. Existing stock count: {StockCount}",
+    stockCount);
 }
 
 app.MapGet("/", () => Results.Ok(new { status = "IndiaScreener API is running" }));

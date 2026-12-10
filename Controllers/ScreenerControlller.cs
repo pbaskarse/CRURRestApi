@@ -10,7 +10,7 @@ namespace WebApplication1.Controllers
 {
     [ApiController]
     [Route("api/[controller]")]
-    [Authorize]
+   
     public class ScreenerController(IDbConnection _db) : ControllerBase
     {
         public record FilterRule(string Field, string Operator, decimal Value);

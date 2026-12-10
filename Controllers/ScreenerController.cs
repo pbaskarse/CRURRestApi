@@ -148,6 +148,7 @@ public sealed class ScreenerController(
             }
         });
 
+
         return Accepted(new
         {
             message = "NSE synchronization requested. Check backend logs for progress."
@@ -224,6 +225,7 @@ public sealed class ScreenerController(
             WHERE UserId = @UserId AND Symbol = @Symbol;
             """,
             new
+
             {
                 UserId = userId,
                 Symbol = symbol.Trim().ToUpperInvariant()

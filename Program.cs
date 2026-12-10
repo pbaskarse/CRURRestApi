@@ -12,15 +12,20 @@ builder.Services.AddHttpClient("NseClient", client =>
     client.Timeout = TimeSpan.FromSeconds(25);
     client.DefaultRequestHeaders.UserAgent.ParseAdd(
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-        "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    client.DefaultRequestHeaders.Accept.ParseAdd(
+        "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8");
+    client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en-US,en;q=0.9");
+    client.DefaultRequestHeaders.ConnectionClose = false;
 })
-.ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+.ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
 {
     UseCookies = true,
     CookieContainer = new System.Net.CookieContainer(),
-    AutomaticDecompression =
-        System.Net.DecompressionMethods.All
+    AutomaticDecompression = System.Net.DecompressionMethods.All,
+    PooledConnectionLifetime = TimeSpan.FromMinutes(10)
 });
+
 builder.Services.AddSingleton<NseDataSyncService>();
 
 builder.Services.AddHostedService<NseDataSyncService>(sp =>

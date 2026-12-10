@@ -80,15 +80,28 @@ public sealed class NseDataSyncService(
         SqliteConnection db,
         CancellationToken ct)
     {
+        
         var client = httpClientFactory.CreateClient("NseClient");
         var url = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv";
 
         using var response = await client.GetAsync(url, ct);
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+        {
+            logger.LogWarning(
+                "NSE equity CSV request returned HTTP {StatusCode}.",
+                (int)response.StatusCode);
+            response.EnsureSuccessStatusCode();
+        }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType;
         if (mediaType?.Contains("html", StringComparison.OrdinalIgnoreCase) == true)
-            throw new InvalidOperationException("NSE returned HTML instead of the equity CSV.");
+        {
+            var bodyPreview = (await response.Content.ReadAsStringAsync(ct))
+                .ReplaceLineEndings(" ");
+            bodyPreview = bodyPreview[..Math.Min(bodyPreview.Length, 200)];
+            throw new InvalidOperationException(
+                $"NSE returned HTML ({mediaType}) instead of EQUITY_L.csv. Preview: {bodyPreview}");
+        }
 
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var parser = new TextFieldParser(stream);
@@ -149,6 +162,7 @@ public sealed class NseDataSyncService(
         int batchLimit,
         CancellationToken ct)
     {
+        
         var client = httpClientFactory.CreateClient("NseClient");
 
         // NSE commonly requires a first request to its home page to establish cookies.
@@ -161,6 +175,7 @@ public sealed class NseDataSyncService(
                     (int)homeResponse.StatusCode);
             }
         }
+
 
         var symbols = (await db.QueryAsync<string>(
             new CommandDefinition("""
@@ -191,12 +206,29 @@ public sealed class NseDataSyncService(
                 request.Headers.Referrer = new Uri("https://www.nseindia.com/");
                 request.Headers.Accept.ParseAdd("application/json, text/plain, */*");
 
-                using var response = await client.SendAsync(request, ct);
+                // using var response = await client.SendAsync(request, ct);
+                // if (!response.IsSuccessStatusCode)
+                // {
+                //     logger.LogWarning(
+                //         "NSE quote request for {Symbol} returned HTTP {StatusCode}.",
+                //         symbol, (int)response.StatusCode);
+                //     continue;
+                // }
+                 using var response = await client.SendAsync(request, ct);
                 if (!response.IsSuccessStatusCode)
                 {
                     logger.LogWarning(
                         "NSE quote request for {Symbol} returned HTTP {StatusCode}.",
                         symbol, (int)response.StatusCode);
+
+                    if ((int)response.StatusCode is 401 or 403 or 429)
+                    {
+                        logger.LogWarning(
+                            "Stopping quote batch early due to NSE rate-limit/blocking status {StatusCode}.",
+                            (int)response.StatusCode);
+                        break;
+                    }
+
                     continue;
                 }
 

@@ -4,267 +4,298 @@ using Dapper;
 using Microsoft.Data.Sqlite;
 using Microsoft.VisualBasic.FileIO;
 
-namespace WebApplication1.Services
+namespace WebApplication1.Services;
+
+public sealed class NseDataSyncService(
+    IConfiguration configuration,
+    IHttpClientFactory httpClientFactory,
+    ILogger<NseDataSyncService> logger) : BackgroundService
 {
-    public class NseDataSyncService(
-        IConfiguration _configuration,
-        IHttpClientFactory _httpClientFactory,
-        ILogger<NseDataSyncService> _logger) : BackgroundService
+    private readonly SemaphoreSlim _syncLock = new(1, 1);
+
+    private string ConnectionString =>
+        configuration.GetConnectionString("DefaultConnection")
+        ?? "Data Source=screener.db";
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        private string ConnectionString =>
-            _configuration.GetConnectionString("DefaultConnection") ?? "Data Source=screener.db";
+        // Give the web host time to finish starting.
+        await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
 
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        while (!stoppingToken.IsCancellationRequested)
         {
-            // Wait 5 seconds after startup so web requests initialize cleanly first
-            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
-
-            while (!stoppingToken.IsCancellationRequested)
+            try
             {
-                try
-                {
-                    await SyncAllMarketDataAsync(stoppingToken);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Error during scheduled NSE market data sync.");
-                }
+                await SyncAllMarketDataAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Scheduled NSE synchronization failed.");
+            }
 
-                // Re-run once every 12 hours
-                await Task.Delay(TimeSpan.FromHours(12), stoppingToken);
+            try
+            {
+                // NSE EOD/quote data does not need to be polled continuously.
+                await Task.Delay(TimeSpan.FromHours(6), stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
             }
         }
+    }
 
-        public async Task SyncAllMarketDataAsync(CancellationToken ct = default)
+    public async Task SyncAllMarketDataAsync(CancellationToken ct = default)
+    {
+        // Prevent the scheduled sync and the manual API trigger from overlapping.
+        if (!await _syncLock.WaitAsync(0, ct))
         {
-            _logger.LogInformation("Starting NSE stock list and price sync...");
+            logger.LogInformation("A stock synchronization is already running.");
+            return;
+        }
+
+        try
+        {
+            logger.LogInformation("Starting NSE stock synchronization.");
 
             await using var db = new SqliteConnection(ConnectionString);
             await db.OpenAsync(ct);
 
             await SyncNseEquityListAsync(db, ct);
-            await SyncLatestBhavcopyPricesAsync(db, ct);
-            await EnrichTopFundamentalsAsync(db, batchLimit: 50, ct);
+            await SyncNseQuotesAsync(db, batchLimit: 50, ct);
 
-            _logger.LogInformation("NSE market data sync completed.");
+            logger.LogInformation("NSE stock synchronization finished.");
+        }
+        finally
+        {
+            _syncLock.Release();
+        }
+    }
+
+    private async Task SyncNseEquityListAsync(
+        SqliteConnection db,
+        CancellationToken ct)
+    {
+        var client = httpClientFactory.CreateClient("NseClient");
+        var url = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv";
+
+        using var response = await client.GetAsync(url, ct);
+        response.EnsureSuccessStatusCode();
+
+        var mediaType = response.Content.Headers.ContentType?.MediaType;
+        if (mediaType?.Contains("html", StringComparison.OrdinalIgnoreCase) == true)
+            throw new InvalidOperationException("NSE returned HTML instead of the equity CSV.");
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var parser = new TextFieldParser(stream);
+        parser.TextFieldType = FieldType.Delimited;
+        parser.SetDelimiters(",");
+        parser.HasFieldsEnclosedInQuotes = true;
+
+        if (!parser.EndOfData)
+            parser.ReadFields(); // Header row.
+
+        using var transaction = db.BeginTransaction();
+        var insertedOrExisting = 0;
+
+        while (!parser.EndOfData && !ct.IsCancellationRequested)
+        {
+            var fields = parser.ReadFields();
+            if (fields is null || fields.Length < 3)
+                continue;
+
+            var symbol = fields[0].Trim();
+            var companyName = fields[1].Trim();
+            var series = fields[2].Trim();
+
+            if (string.IsNullOrWhiteSpace(symbol) ||
+                string.IsNullOrWhiteSpace(companyName) ||
+                !series.Equals("EQ", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            await db.ExecuteAsync("""
+                INSERT OR IGNORE INTO Stocks
+                    (Symbol, CompanyName, Sector, CurrentPrice, MarketCap,
+                     StockPE, ROE, ROCE, DebtToEquity, DividendYield, UpdatedAt)
+                VALUES
+                    (@Symbol, @CompanyName, 'General', 0, 0, 0, 0, 0, 0, 0,
+                     datetime('now'));
+                """,
+                new { Symbol = symbol, CompanyName = companyName },
+                transaction);
+
+            // Also refresh the company name when NSE changes its listing name.
+            await db.ExecuteAsync("""
+                UPDATE Stocks
+                SET CompanyName = @CompanyName
+                WHERE Symbol = @Symbol;
+                """,
+                new { Symbol = symbol, CompanyName = companyName },
+                transaction);
+
+            insertedOrExisting++;
         }
 
-        // 1. Download official NSE EQUITY_L.csv (~2,000+ stocks)
-        private async Task SyncNseEquityListAsync(SqliteConnection db, CancellationToken ct)
+        transaction.Commit();
+        logger.LogInformation("Processed {Count} NSE equity symbols.", insertedOrExisting);
+    }
+
+    private async Task SyncNseQuotesAsync(
+        SqliteConnection db,
+        int batchLimit,
+        CancellationToken ct)
+    {
+        var client = httpClientFactory.CreateClient("NseClient");
+
+        // NSE commonly requires a first request to its home page to establish cookies.
+        using (var homeResponse = await client.GetAsync("https://www.nseindia.com/", ct))
         {
-            var client = CreateNseHttpClient();
-            var response = await client.GetAsync("https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv", ct);
-            response.EnsureSuccessStatusCode();
-
-            // Guard against NSE returning an HTML block page with a 200 OK status
-            var contentType = response.Content.Headers.ContentType?.MediaType;
-            if (contentType != null && contentType.Contains("html", StringComparison.OrdinalIgnoreCase))
+            if (!homeResponse.IsSuccessStatusCode)
             {
-                var preview = await response.Content.ReadAsStringAsync(ct);
-                throw new InvalidOperationException($"NSE returned HTML instead of CSV. Preview: {preview[..Math.Min(200, preview.Length)]}");
-            }
-
-            await using var csvStream = await response.Content.ReadAsStreamAsync(ct);
-
-
-            using var parser = new TextFieldParser(csvStream);
-            parser.TextFieldType = FieldType.Delimited;
-            parser.SetDelimiters(",");
-            parser.HasFieldsEnclosedInQuotes = true;
-
-            if (!parser.EndOfData) parser.ReadLine(); // Skip header
-
-            using var transaction = db.BeginTransaction();
-            int count = 0;
-
-            while (!parser.EndOfData && !ct.IsCancellationRequested)
-            {
-                var fields = parser.ReadFields();
-                if (fields == null || fields.Length < 3) continue;
-
-                var symbol = fields[0].Trim();
-                var companyName = fields[1].Trim();
-                var series = fields[2].Trim();
-
-                if (series != "EQ") continue;
-
-                await db.ExecuteAsync("""
-                    INSERT OR IGNORE INTO Stocks 
-                    (Symbol, CompanyName, Sector, CurrentPrice, MarketCap, StockPE, ROE, ROCE, DebtToEquity, DividendYield, UpdatedAt)
-                    VALUES 
-                    (@Symbol, @CompanyName, 'General', 0, 0, 0, 0, 0, 0, 0, datetime('now'));
-                    """, new { Symbol = symbol, CompanyName = companyName }, transaction);
-
-                count++;
-            }
-
-            transaction.Commit();
-            _logger.LogInformation("Synced {Count} NSE EQ symbols.", count);
-        }
-
-        // 2. Download latest NSE Bhavcopy CSV for EOD closing prices
-        private async Task SyncLatestBhavcopyPricesAsync(SqliteConnection db, CancellationToken ct)
-        {
-            var client = CreateNseHttpClient();
-            var istZone = TimeZoneInfo.FindSystemTimeZoneById("India Standard Time");
-            var istNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, istZone);
-
-            // Check today and up to 5 previous days to handle weekends/market holidays
-            for (int daysBack = 0; daysBack <= 5; daysBack++)
-            {
-                var targetDate = istNow.AddDays(-daysBack);
-                if (targetDate.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday) continue;
-
-                var dateStr = targetDate.ToString("ddMMyyyy", CultureInfo.InvariantCulture);
-               var url = $"https://nseindia.com_{dateStr}.csv";
-
-                try
-                {
-                    var response = await client.GetAsync(url, ct);
-                    if (!response.IsSuccessStatusCode) continue;
-
-                    await using var stream = await response.Content.ReadAsStreamAsync(ct);
-                    using var parser = new TextFieldParser(stream);
-                    parser.TextFieldType = FieldType.Delimited;
-                    parser.SetDelimiters(",");
-                    parser.HasFieldsEnclosedInQuotes = true;
-
-                    if (!parser.EndOfData) parser.ReadLine(); // Skip header
-
-                    using var transaction = db.BeginTransaction();
-                    int updated = 0;
-
-                    while (!parser.EndOfData && !ct.IsCancellationRequested)
-                    {
-                        var cols = parser.ReadFields();
-                        // Columns: SYMBOL(0), SERIES(1), DATE1(2), PREV_CLOSE(3), OPEN(4), HIGH(5), LOW(6), LAST(7), CLOSE(8)
-                        if (cols == null || cols.Length < 9) continue;
-
-                        var symbol = cols[0].Trim();
-                        var series = cols[1].Trim();
-                        if (series != "EQ") continue;
-
-                        if (decimal.TryParse(cols[8].Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out var closePrice))
-                        {
-                            await db.ExecuteAsync("""
-                                UPDATE Stocks 
-                                SET CurrentPrice = @Price, UpdatedAt = datetime('now')
-                                WHERE Symbol = @Symbol;
-                                """, new { Price = closePrice, Symbol = symbol }, transaction);
-                            updated++;
-                        }
-                    }
-
-                    transaction.Commit();
-                    _logger.LogInformation("Updated EOD prices for {Count} stocks from Bhavcopy ({Date}).", updated, dateStr);
-                    return; // Stop once latest trading day is processed
-                }
-                catch (HttpRequestException)
-                {
-                    // File not yet published for this date; try previous day
-                }
+                logger.LogWarning(
+                    "NSE home-page cookie initialization returned HTTP {StatusCode}.",
+                    (int)homeResponse.StatusCode);
             }
         }
 
-        // 3. Enrich fundamental ratios (Sector, Market Cap, P/E, ROE, Debt/Eq) in throttled batches
-        private async Task EnrichTopFundamentalsAsync(SqliteConnection db, int batchLimit, CancellationToken ct)
-        {
-            var symbols = (await db.QueryAsync<string>("""
-                SELECT Symbol FROM Stocks 
-                WHERE MarketCap = 0 AND CurrentPrice > 0
-                ORDER BY CurrentPrice DESC
+        var symbols = (await db.QueryAsync<string>(
+            new CommandDefinition("""
+                SELECT Symbol
+                FROM Stocks
+                ORDER BY
+                    CASE WHEN CurrentPrice <= 0 THEN 0 ELSE 1 END,
+                    UpdatedAt ASC,
+                    Symbol ASC
                 LIMIT @Limit;
-                """, new { Limit = batchLimit })).ToList();
+                """,
+                new { Limit = batchLimit },
+                cancellationToken: ct))).ToList();
 
-            var client = _httpClientFactory.CreateClient();
-            client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0");
+        var updated = 0;
 
-            foreach (var symbol in symbols)
+        foreach (var symbol in symbols)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            try
             {
-                if (ct.IsCancellationRequested) break;
+                var url = "https://www.nseindia.com/api/quote-equity?symbol=" +
+                          Uri.EscapeDataString(symbol);
 
-                try
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Referrer = new Uri("https://www.nseindia.com/");
+                request.Headers.Accept.ParseAdd("application/json, text/plain, */*");
+
+                using var response = await client.SendAsync(request, ct);
+                if (!response.IsSuccessStatusCode)
                 {
-                    var url = $"https://yahoo.com{symbol}.NS?modules=assetProfile,summaryDetail,financialData,defaultKeyStatistics";
-                    var json = await client.GetStringAsync(url, ct);
-                    using var doc = JsonDocument.Parse(json);
-
-                    var result = doc.RootElement
-                        .GetProperty("quoteSummary")
-                        .GetProperty("result")[0];
-
-                    var sector = result.TryGetProperty("assetProfile", out var profile) &&
-                                 profile.TryGetProperty("sector", out var secProp)
-                        ? secProp.GetString() ?? "General"
-                        : "General";
-
-                    decimal marketCapCr = 0;
-                    decimal trailingPE = 0;
-                    decimal divYield = 0;
-
-                    if (result.TryGetProperty("summaryDetail", out var summary))
-                    {
-                        if (summary.TryGetProperty("marketCap", out var mc) && mc.TryGetProperty("raw", out var mcRaw))
-                            marketCapCr = Math.Round(mcRaw.GetDecimal() / 10_000_000m, 2); // Convert INR to Crores
-
-                        if (summary.TryGetProperty("trailingPE", out var pe) && pe.TryGetProperty("raw", out var peRaw))
-                            trailingPE = Math.Round(peRaw.GetDecimal(), 2);
-
-                        if (summary.TryGetProperty("dividendYield", out var dy) && dy.TryGetProperty("raw", out var dyRaw))
-                            divYield = Math.Round(dyRaw.GetDecimal() * 100m, 2);
-                    }
-
-                    decimal roe = 0;
-                    decimal debtToEquity = 0;
-
-                    if (result.TryGetProperty("financialData", out var fin))
-                    {
-                        if (fin.TryGetProperty("returnOnEquity", out var roeProp) && roeProp.TryGetProperty("raw", out var roeRaw))
-                            roe = Math.Round(roeRaw.GetDecimal() * 100m, 2);
-
-                        if (fin.TryGetProperty("debtToEquity", out var dteProp) && dteProp.TryGetProperty("raw", out var dteRaw))
-                            debtToEquity = Math.Round(dteRaw.GetDecimal() / 100m, 2);
-                    }
-
-                    await db.ExecuteAsync("""
-                        UPDATE Stocks 
-                        SET Sector = @Sector,
-MarketCap = @MarketCap,
-StockPE = @StockPE,
-ROE = @ROE,
-ROCE = @ROE,
-DebtToEquity = @DebtToEquity,
-DividendYield = @DividendYield,
-UpdatedAt = datetime('now')
-WHERE Symbol = @Symbol;
-""", new
-                    {
-                        Sector = sector,
-                        MarketCap = marketCapCr,
-                        StockPE = trailingPE,
-                        ROE = roe,
-                        DebtToEquity = debtToEquity,
-                        DividendYield = divYield,
-                        Symbol = symbol
-                    });
-                    // Throttle requests to avoid rate limiting
-                    await Task.Delay(300, ct);
+                    logger.LogWarning(
+                        "NSE quote request for {Symbol} returned HTTP {StatusCode}.",
+                        symbol, (int)response.StatusCode);
+                    continue;
                 }
-                catch
+
+                await using var contentStream =
+                    await response.Content.ReadAsStreamAsync(ct);
+
+                using var document = await JsonDocument.ParseAsync(
+                    contentStream, cancellationToken: ct);
+
+                var root = document.RootElement;
+
+                if (!TryGetNestedDecimal(root, out var lastPrice,
+                        "priceInfo", "lastPrice") ||
+                    lastPrice <= 0)
                 {
-                    // Skip symbols without Yahoo summary data
+                    logger.LogWarning(
+                        "NSE response did not contain a valid lastPrice for {Symbol}.",
+                        symbol);
+                    continue;
                 }
+
+                var sector = TryGetNestedString(root,
+                    "industryInfo", "sector") ?? "General";
+
+                await db.ExecuteAsync(new CommandDefinition("""
+                    UPDATE Stocks
+                    SET CurrentPrice = @CurrentPrice,
+                        Sector = CASE
+                            WHEN @Sector IS NULL OR @Sector = '' OR @Sector = 'General'
+                            THEN Sector ELSE @Sector END,
+                        UpdatedAt = datetime('now')
+                    WHERE Symbol = @Symbol;
+                    """,
+                    new
+                    {
+                        Symbol = symbol,
+                        CurrentPrice = lastPrice,
+                        Sector = sector
+                    },
+                    cancellationToken: ct));
+
+                updated++;
+
+                // Be polite to NSE; aggressive parallel requests may be blocked.
+                await Task.Delay(TimeSpan.FromMilliseconds(700), ct);
+            }
+            catch (JsonException ex)
+            {
+                logger.LogWarning(ex, "NSE returned invalid JSON for {Symbol}.", symbol);
+            }
+            catch (HttpRequestException ex)
+            {
+                logger.LogWarning(ex, "NSE quote request failed for {Symbol}.", symbol);
             }
         }
-        private HttpClient CreateNseHttpClient()
+
+        logger.LogInformation(
+            "NSE quote batch completed. Updated {Updated} of {Attempted} symbols.",
+            updated, symbols.Count);
+    }
+
+    private static bool TryGetNestedDecimal(
+        JsonElement element,
+        out decimal value,
+        params string[] path)
+    {
+        value = 0;
+        foreach (var propertyName in path)
         {
-            var client = _httpClientFactory.CreateClient("NseClient");
-            client.DefaultRequestHeaders.Clear();
-            client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-            client.DefaultRequestHeaders.Add("Accept", "text/csv,application/csv,text/plain,*/*");
-            client.DefaultRequestHeaders.Add("Accept-Language", "en-US,en;q=0.9");
-            client.DefaultRequestHeaders.Add("Referer", "https://nseindia.com");
-            return client;
+            if (element.ValueKind != JsonValueKind.Object ||
+                !element.TryGetProperty(propertyName, out element))
+                return false;
         }
+
+        if (element.ValueKind == JsonValueKind.Number)
+            return element.TryGetDecimal(out value);
+
+        if (element.ValueKind == JsonValueKind.String)
+            return decimal.TryParse(
+                element.GetString(),
+                NumberStyles.Any,
+                CultureInfo.InvariantCulture,
+                out value);
+
+        return false;
+    }
+
+    private static string? TryGetNestedString(
+        JsonElement element,
+        params string[] path)
+    {
+        foreach (var propertyName in path)
+        {
+            if (element.ValueKind != JsonValueKind.Object ||
+                !element.TryGetProperty(propertyName, out element))
+                return null;
+        }
+
+        return element.ValueKind == JsonValueKind.String
+            ? element.GetString()
+            : null;
     }
 }
